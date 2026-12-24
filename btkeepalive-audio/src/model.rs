@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::tables::{build_binaural_table, build_preset_table, TABLE_SECONDS};
 
 /// Snapshot of playback settings used to (re)build tables.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderParams {
     /// Active preset, or binaural carrier when `preset` is binaural.
     pub preset: NoisePresetKind,
@@ -51,15 +51,22 @@ pub struct RenderModel {
 
 impl RenderModel {
     /// Build tables for `params`. Costs a few ms; call off the hot path.
+    ///
+    /// Pulse mode renders synthesized bursts directly and never reads the
+    /// precomputed tables, so it skips allocation entirely.
     #[must_use]
     pub fn build(params: RenderParams) -> Self {
         let sr = params.sample_rate.max(1);
-        let (noise_table, binaural_table) = match params.preset {
-            NoisePresetKind::Noise(p) => (build_preset_table(p, sr, TABLE_SECONDS), Vec::new()),
-            NoisePresetKind::Binaural { beat_hz } => (
-                Vec::new(),
-                build_binaural_table(sr, params.carrier_hz, beat_hz, TABLE_SECONDS),
-            ),
+        let (noise_table, binaural_table) = if params.mode == KeepaliveMode::Pulse {
+            (Vec::new(), Vec::new())
+        } else {
+            match params.preset {
+                NoisePresetKind::Noise(p) => (build_preset_table(p, sr, TABLE_SECONDS), Vec::new()),
+                NoisePresetKind::Binaural { beat_hz } => (
+                    Vec::new(),
+                    build_binaural_table(sr, params.carrier_hz, beat_hz, TABLE_SECONDS),
+                ),
+            }
         };
         Self {
             params,
@@ -69,6 +76,12 @@ impl RenderModel {
             binaural_pos: 0,
             pulse_state: PulseState::default(),
         }
+    }
+
+    /// Bytes held by precomputed audio tables.
+    #[must_use]
+    pub fn table_bytes(&self) -> usize {
+        (self.noise_table.len() + self.binaural_table.len()) * std::mem::size_of::<f32>()
     }
 
     /// Current params.
@@ -101,13 +114,12 @@ impl RenderModel {
         }
         match self.params.preset {
             NoisePresetKind::Noise(_) => {
-                blit_mono_loop(&self.noise_table, &mut self.noise_pos, out);
+                blit_mono_loop(&self.noise_table, &mut self.noise_pos, out, volume);
             }
             NoisePresetKind::Binaural { .. } => {
-                blit_stereo_loop(&self.binaural_table, &mut self.binaural_pos, out);
+                blit_stereo_loop(&self.binaural_table, &mut self.binaural_pos, out, volume);
             }
         }
-        apply_gain(out, volume);
     }
 }
 
@@ -167,14 +179,20 @@ fn apply_gain(out: &mut [f32], volume: f32) {
     }
 }
 
-fn blit_mono_loop(table: &[f32], pos: &mut usize, out: &mut [f32]) {
+fn blit_mono_loop(table: &[f32], pos: &mut usize, out: &mut [f32], volume: f32) {
     if table.is_empty() {
         out.fill(0.0);
         return;
     }
+    let unit_gain = (volume - 1.0).abs() < f32::EPSILON;
     let (frames, _) = out.as_chunks_mut::<2>();
     for frame in frames {
-        let s = table[*pos];
+        let raw = table[*pos];
+        let s = if unit_gain {
+            raw.clamp(-1.0, 1.0)
+        } else {
+            (raw * volume).clamp(-1.0, 1.0)
+        };
         frame[0] = s;
         frame[1] = s;
         *pos += 1;
@@ -184,19 +202,31 @@ fn blit_mono_loop(table: &[f32], pos: &mut usize, out: &mut [f32]) {
     }
 }
 
-fn blit_stereo_loop(table: &[f32], pos: &mut usize, out: &mut [f32]) {
+fn blit_stereo_loop(table: &[f32], pos: &mut usize, out: &mut [f32], volume: f32) {
     if table.is_empty() {
         out.fill(0.0);
         return;
     }
     debug_assert_eq!(table.len() % 2, 0);
+    let unit_gain = (volume - 1.0).abs() < f32::EPSILON;
     let (frames, _) = out.as_chunks_mut::<2>();
     let table_frames = table.len() / 2;
+    if *pos >= table_frames {
+        *pos %= table_frames;
+    }
     for frame in frames {
-        let i = (*pos % table_frames) * 2;
-        frame[0] = table[i];
-        frame[1] = table[i + 1];
+        let i = *pos * 2;
+        if unit_gain {
+            frame[0] = table[i].clamp(-1.0, 1.0);
+            frame[1] = table[i + 1].clamp(-1.0, 1.0);
+        } else {
+            frame[0] = (table[i] * volume).clamp(-1.0, 1.0);
+            frame[1] = (table[i + 1] * volume).clamp(-1.0, 1.0);
+        }
         *pos += 1;
+        if *pos >= table_frames {
+            *pos = 0;
+        }
     }
 }
 
@@ -288,5 +318,52 @@ mod tests {
         assert!((load_volume(&shared) - 0.02).abs() < 1e-9);
         store_volume(&shared, 0.05);
         assert!((load_volume(&shared) - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pulse_mode_skips_table_allocation() {
+        for preset in [
+            NoisePresetKind::Noise(NoisePreset::Brown),
+            NoisePresetKind::Binaural { beat_hz: 40.0 },
+        ] {
+            let mut m = RenderModel::build(RenderParams {
+                preset,
+                sample_rate: 48_000,
+                carrier_hz: 200.0,
+                mode: KeepaliveMode::Pulse,
+                pulse: PulseParams {
+                    sample_rate: 48_000,
+                    duration_sec: 1.0,
+                    interval_sec: 55.0,
+                    amplitude: 0.0001,
+                },
+            });
+            assert_eq!(m.table_bytes(), 0);
+            let mut out = vec![0.0f32; 2 * 512];
+            m.render_into(&mut out, 0.02, true);
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn continuous_mode_allocates_expected_tables() {
+        let noise = continuous_brown();
+        assert_eq!(noise.table_bytes(), 48_000 * (TABLE_SECONDS as usize) * 4);
+        let binaural = RenderModel::build(RenderParams {
+            preset: NoisePresetKind::Binaural { beat_hz: 40.0 },
+            sample_rate: 48_000,
+            carrier_hz: 200.0,
+            mode: KeepaliveMode::Continuous,
+            pulse: PulseParams {
+                sample_rate: 48_000,
+                duration_sec: 1.0,
+                interval_sec: 55.0,
+                amplitude: 0.0001,
+            },
+        });
+        assert_eq!(
+            binaural.table_bytes(),
+            48_000 * (TABLE_SECONDS as usize) * 2 * 4
+        );
     }
 }

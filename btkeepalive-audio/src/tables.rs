@@ -10,7 +10,10 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 /// Seconds of audio precomputed per preset table.
-pub const TABLE_SECONDS: u32 = 10;
+///
+/// Two seconds keeps memory small (384 KB mono, 768 KB stereo at 48 kHz)
+/// while still avoiding audible short-loop periodicity.
+pub const TABLE_SECONDS: u32 = 2;
 
 /// Build a mono `f32` table for one noise preset.
 ///

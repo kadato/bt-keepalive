@@ -159,14 +159,10 @@ impl PulseRuntime {
     pub fn sleep_until_next(&self, now: Instant, stream_open: bool) -> Duration {
         if stream_open {
             if let Some(end) = self.burst_end_at {
-                return end
-                    .saturating_duration_since(now)
-                    .min(Duration::from_secs(5));
+                return end.saturating_duration_since(now);
             }
         }
-        self.next_burst_at
-            .saturating_duration_since(now)
-            .min(Duration::from_secs(5))
+        self.next_burst_at.saturating_duration_since(now)
     }
 
     /// Burst length, for the render path.
@@ -307,6 +303,19 @@ mod tests {
         rt.on_open_failed(start, Duration::from_secs(2));
         assert!(!rt.burst_due(start + Duration::from_secs(1)));
         assert!(rt.burst_due(start + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn pulse_runtime_sleeps_full_interval_between_bursts() {
+        let start = Instant::now();
+        let mut rt = PulseRuntime::new_at(start, 55.0, 1.0);
+        rt.on_opened(start);
+        assert_eq!(rt.sleep_until_next(start, true), Duration::from_secs(1));
+        rt.on_burst_ended();
+        assert_eq!(
+            rt.sleep_until_next(start + Duration::from_secs(1), false),
+            Duration::from_secs(54)
+        );
     }
 
     #[test]
