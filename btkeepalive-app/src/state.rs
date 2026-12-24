@@ -9,7 +9,7 @@ use btkeepalive_core::config::{Config, KeepaliveMode, Preset};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use btkeepalive_audio::model::store_volume;
@@ -50,6 +50,7 @@ pub struct AppState {
     config: Mutex<Config>,
     config_path: PathBuf,
     dirty_at: Mutex<Option<Instant>>,
+    save_cv: Condvar,
     last_save: Mutex<Instant>,
     /// `f32` volume bits for the audio thread.
     pub volume_bits: AtomicU32,
@@ -72,6 +73,7 @@ impl AppState {
             config: Mutex::new(config),
             config_path,
             dirty_at: Mutex::new(None),
+            save_cv: Condvar::new(),
             last_save: Mutex::new(Instant::now()),
             device_name: RwLock::new(None),
             device_error: RwLock::new(None),
@@ -236,6 +238,39 @@ impl AppState {
 
     fn mark_dirty(&self) {
         *self.dirty_at.lock().expect("dirty lock") = Some(Instant::now());
+        self.save_cv.notify_one();
+    }
+
+    /// Block until a mutation arrives, wait out the debounce window,
+    /// then persist once. Uses zero wakeups while idle.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn wait_and_sweep_save(&self) {
+        let mut dirty = self.dirty_at.lock().expect("dirty lock");
+        loop {
+            match *dirty {
+                None => {
+                    dirty = self.save_cv.wait(dirty).expect("dirty lock");
+                }
+                Some(t) => {
+                    let elapsed = t.elapsed();
+                    if elapsed >= SAVE_DEBOUNCE {
+                        drop(dirty);
+                        let snapshot = self.config_snapshot();
+                        if snapshot.save_to_path(&self.config_path).is_ok() {
+                            *self.last_save.lock().expect("save lock") = Instant::now();
+                            *self.dirty_at.lock().expect("dirty lock") = None;
+                        }
+                        return;
+                    }
+                    let remaining = SAVE_DEBOUNCE - elapsed;
+                    let (guard, _) = self
+                        .save_cv
+                        .wait_timeout(dirty, remaining)
+                        .expect("dirty lock");
+                    dirty = guard;
+                }
+            }
+        }
     }
 
     /// Persist when the debounce window has passed. Called by the
@@ -364,5 +399,20 @@ mod tests {
         s.sweep_save();
         let saved = Config::load_from_path(&s.config_path);
         assert!((saved.volume - 0.07).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wait_and_sweep_save_persists_after_debounce() {
+        let (_d, s) = state();
+        let s = std::sync::Arc::new(s);
+        let worker = std::sync::Arc::clone(&s);
+        let handle = std::thread::spawn(move || {
+            worker.wait_and_sweep_save();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        s.set_volume(0.08).unwrap();
+        handle.join().unwrap();
+        let saved = Config::load_from_path(&s.config_path);
+        assert!((saved.volume - 0.08).abs() < 1e-12);
     }
 }

@@ -13,19 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How often the manager rechecks when healthy and idle.
-const IDLE_TICK: Duration = Duration::from_millis(250);
-
 /// Delay before retrying a failed open. A missing headset at boot or a
 /// disconnected headset retries here, so reconnects play within seconds
-/// without spamming the log every 250 ms.
+/// without spamming the log.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// Cap for any single sleep. Pulse waits of ~54 s wake every 5 s so a
-/// Play or Pause click never waits long.
-const MAX_SLEEP: Duration = Duration::from_secs(5);
-
-/// Commands from the UI thread to the manager thread.
+/// Commands from the UI thread or stream callback to the manager thread.
 #[derive(Debug)]
 pub enum ManagerCmd {
     /// Rebuild tables from settings. Keeps a healthy stream open.
@@ -33,6 +26,8 @@ pub enum ManagerCmd {
     /// Default device or list changed. Drops the stream so the next tick
     /// reopens on the current default, even if the old stream still looks open.
     DeviceChanged(Config),
+    /// Audio callback reported an error; wake immediately to reopen.
+    StreamFailed,
     /// Shut the manager down.
     Stop,
 }
@@ -62,12 +57,20 @@ impl AudioManager {
         // Friendly device name for the status card.
         on_device_text(OutputStream::device_name(), None);
         let (tx, rx) = mpsc::channel();
+        let worker_tx = tx.clone();
         let worker_shared = Arc::clone(&shared);
         let worker_config = config.clone();
         let thread = std::thread::Builder::new()
             .name("audio-manager".to_string())
             .spawn(move || {
-                manager_loop(worker_config, worker_shared, rx, log_error, on_device_text);
+                manager_loop(
+                    worker_config,
+                    worker_shared,
+                    worker_tx,
+                    rx,
+                    log_error,
+                    on_device_text,
+                );
             })
             .expect("audio manager thread spawns");
         (
@@ -104,6 +107,7 @@ impl Drop for AudioManager {
 struct Worker {
     config: Config,
     shared: Arc<SharedAudio>,
+    tx: mpsc::Sender<ManagerCmd>,
     stream: Option<OutputStream>,
     pulse: Option<PulseRuntime>,
     stream_failed: Arc<AtomicBool>,
@@ -167,12 +171,14 @@ impl Worker {
                 }
                 true
             }
+            ManagerCmd::StreamFailed => true,
             ManagerCmd::Stop => false,
         }
     }
 
-    /// One scheduler tick. Returns how long to wait for the next event.
-    fn tick(&mut self) -> Duration {
+    /// One scheduler tick. Returns `None` to block until the next command,
+    /// or `Some(duration)` when a pulse or retry deadline is pending.
+    fn tick(&mut self) -> Option<Duration> {
         let now = Instant::now();
         // A cpal error callback fired since the last tick. The handle is
         // stale after a headset disconnect, so drop it and reopen.
@@ -194,27 +200,30 @@ impl Worker {
             if self.stream.is_some() {
                 self.stream = None;
             }
-            return IDLE_TICK;
+            return None;
         }
         if self.config.keepalive_mode == KeepaliveMode::Pulse {
-            return self.tick_pulse(now);
+            return Some(self.tick_pulse(now));
         }
         // Continuous: hold one stream open, retry with backoff when the
         // headset is missing at boot or disconnected later.
         if self.stream.is_some() {
-            return IDLE_TICK;
+            return None;
         }
         if !self.retry.allowed(now) {
-            return retry_wait(&self.retry, now);
+            return Some(retry_wait(&self.retry, now));
         }
         self.stream = self.open_stream();
-        IDLE_TICK
+        if self.stream.is_some() {
+            None
+        } else {
+            Some(retry_wait(&self.retry, now))
+        }
     }
 
     fn tick_pulse(&mut self, now: Instant) -> Duration {
         if self.pulse.is_none() {
             self.pulse = pulse_runtime(&self.config);
-            return IDLE_TICK;
         }
         if self.stream.is_some() {
             let active = self
@@ -223,24 +232,22 @@ impl Worker {
                 .map(|p| p.burst_active(now))
                 .unwrap_or(false);
             if active {
-                let wait = self
+                return self
                     .pulse
                     .as_ref()
                     .map(|p| p.sleep_until_next(now, true))
-                    .unwrap_or(IDLE_TICK);
-                return wait.min(MAX_SLEEP);
+                    .unwrap_or(RETRY_DELAY);
             }
             // Burst finished: close until the next one.
             self.stream = None;
             if let Some(p) = self.pulse.as_mut() {
                 p.on_burst_ended();
             }
-            let wait = self
+            return self
                 .pulse
                 .as_ref()
                 .map(|p| p.sleep_until_next(now, false))
-                .unwrap_or(IDLE_TICK);
-            return wait.min(MAX_SLEEP);
+                .unwrap_or(RETRY_DELAY);
         }
         // Stream closed between bursts.
         let due = self
@@ -249,12 +256,11 @@ impl Worker {
             .map(|p| p.burst_due(now))
             .unwrap_or(false);
         if !due {
-            let wait = self
+            return self
                 .pulse
                 .as_ref()
                 .map(|p| p.sleep_until_next(now, false))
-                .unwrap_or(IDLE_TICK);
-            return wait.min(MAX_SLEEP);
+                .unwrap_or(RETRY_DELAY);
         }
         let opened = self.open_stream_or_wait(now);
         if opened.is_some() {
@@ -264,19 +270,16 @@ impl Worker {
             }
             reset_pulse_positions(&self.shared);
             self.retry.on_success();
-            let wait = self
+            return self
                 .pulse
                 .as_ref()
                 .map(|p| p.sleep_until_next(now, true))
-                .unwrap_or(IDLE_TICK);
-            return wait.min(MAX_SLEEP).max(IDLE_TICK);
+                .unwrap_or(RETRY_DELAY);
         }
-        let wait = self
-            .pulse
+        self.pulse
             .as_ref()
             .map(|p| p.sleep_until_next(now, false))
-            .unwrap_or(IDLE_TICK);
-        wait.min(MAX_SLEEP)
+            .unwrap_or(RETRY_DELAY)
     }
 
     /// Attempt an open for pulse bursts. Failures retry in seconds with
@@ -331,9 +334,11 @@ impl Worker {
     fn try_open(&self) -> Result<OutputStream, btkeepalive_audio::stream_cpal::StreamError> {
         let failed = Arc::clone(&self.stream_failed);
         let error_text = Arc::clone(&self.stream_error);
+        let tx = self.tx.clone();
         OutputStream::open(Arc::clone(&self.shared), move |s: String| {
             *error_text.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
             failed.store(true, Ordering::SeqCst);
+            let _ = tx.send(ManagerCmd::StreamFailed);
         })
     }
 
@@ -353,6 +358,7 @@ impl Worker {
 fn manager_loop(
     config: Config,
     shared: Arc<SharedAudio>,
+    tx: mpsc::Sender<ManagerCmd>,
     rx: mpsc::Receiver<ManagerCmd>,
     log_error: Arc<dyn Fn(String) + Send + Sync>,
     on_device_text: Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>,
@@ -361,6 +367,7 @@ fn manager_loop(
         pulse: pulse_runtime(&config),
         config,
         shared,
+        tx,
         stream: None,
         stream_failed: Arc::new(AtomicBool::new(false)),
         stream_error: Arc::new(Mutex::new(None)),
@@ -373,23 +380,46 @@ fn manager_loop(
     worker.apply(ManagerCmd::Rebuild(seed));
 
     loop {
-        let wait = worker.tick();
-        match rx.recv_timeout(wait) {
-            Ok(cmd) => {
-                if !worker.apply(cmd) {
-                    return;
+        match worker.tick() {
+            None => match rx.recv() {
+                Ok(cmd) => {
+                    if !worker.apply(cmd) {
+                        return;
+                    }
                 }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(_) => return,
+            },
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(cmd) => {
+                    if !worker.apply(cmd) {
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            },
         }
     }
 }
 
 fn rebuild_shared(config: &Config, shared: &Arc<SharedAudio>) {
     let params = params_from_config(config, current_rate_hint());
-    if let Ok(mut model) = shared.model.lock() {
-        *model = RenderModel::build(params);
+    // Skip expensive table regeneration when only volume or play state changed.
+    let needs_rebuild = shared
+        .model
+        .lock()
+        .map(|model| model.params() != params)
+        .unwrap_or(true);
+    if needs_rebuild {
+        let new_model = RenderModel::build(params);
+        // Drop the previous table outside the mutex so the audio callback
+        // never waits on deallocation.
+        let old_model = shared
+            .model
+            .lock()
+            .ok()
+            .map(|mut model| std::mem::replace(&mut *model, new_model));
+        drop(old_model);
     }
     store_volume(&shared.volume_bits, config.volume as f32);
     shared
@@ -423,5 +453,5 @@ fn pulse_runtime(config: &Config) -> Option<PulseRuntime> {
 }
 
 fn retry_wait(retry: &OpenRetry, now: Instant) -> Duration {
-    retry.wait_remaining(now).min(MAX_SLEEP)
+    retry.wait_remaining(now)
 }
