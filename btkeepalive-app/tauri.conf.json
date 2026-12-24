@@ -8,19 +8,7 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "BT KeepAlive Settings",
-        "width": 560,
-        "height": 760,
-        "minWidth": 480,
-        "minHeight": 600,
-        "visible": false,
-        "decorations": true,
-        "resizable": true
-      }
-    ]
+    "windows": []
   },
   "bundle": {
     "active": true,

@@ -11,8 +11,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, PhysicalPosition, Position, Wry};
 
-use crate::state::AppState;
-use crate::tray_art::render_icon;
+use crate::state::{AppState, UiState};
+use crate::tray_art::{render_icon, ICON_SIZE};
 
 /// Menu item ids.
 pub const ID_PLAY: &str = "play";
@@ -34,6 +34,8 @@ pub struct TrayState {
     tray: TrayIcon,
     play_item: MenuItem<Wry>,
     update_item: MenuItem<Wry>,
+    active_icon: Vec<u8>,
+    paused_icon: Vec<u8>,
 }
 
 impl TrayState {
@@ -48,9 +50,15 @@ impl TrayState {
         } else {
             "Check for updates"
         });
-        let _ = self.tray.set_tooltip(Some(tooltip_text(state)));
-        let pixels = render_icon(snap.playing);
-        let _ = self.tray.set_icon(Some(Image::new(&pixels, 64, 64)));
+        let _ = self.tray.set_tooltip(Some(tooltip_text(&snap)));
+        let pixels = if snap.playing {
+            &self.active_icon
+        } else {
+            &self.paused_icon
+        };
+        let _ = self
+            .tray
+            .set_icon(Some(Image::new(pixels, ICON_SIZE as u32, ICON_SIZE as u32)));
     }
 }
 
@@ -96,13 +104,19 @@ pub fn build_tray(
     )
     .map_err(|e| format!("tray menu failed: {e}"))?;
 
-    let pixels = render_icon(snap.playing);
-    let icon = Image::new(&pixels, 64, 64);
+    let active_icon = render_icon(true);
+    let paused_icon = render_icon(false);
+    let initial_pixels = if snap.playing {
+        &active_icon
+    } else {
+        &paused_icon
+    };
+    let icon = Image::new(initial_pixels, ICON_SIZE as u32, ICON_SIZE as u32);
     let left_clicks = clicks.clone();
     let tray = TrayIconBuilder::with_id("main")
         .icon(icon)
         .menu(&menu)
-        .tooltip(tooltip_text(state))
+        .tooltip(tooltip_text(&snap))
         .on_menu_event(move |_app, event| {
             let _ = clicks.send(TrayClick {
                 id: event.id.as_ref().to_string(),
@@ -129,24 +143,35 @@ pub fn build_tray(
         tray,
         play_item,
         update_item,
+        active_icon,
+        paused_icon,
     })
 }
 
 /// Show the settings window docked to the right edge of the screen,
-/// just above the taskbar. The tray lives bottom-right, so opening
-/// here keeps the mouse close to the window.
+/// just above the taskbar. Lazily creates the WebView2 window so the
+/// idle tray process does not keep Chromium resident.
 pub fn show_main_window(app: &AppHandle<Wry>, anchor: Option<PhysicalPosition<f64>>) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    // Already open: leave it where the user put it, just focus.
-    if window.is_visible().unwrap_or(false) {
+    if let Some(window) = app.get_webview_window("main") {
+        // Already open: leave it where the user put it, just focus.
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
         return;
     }
+    let Ok(window) =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("BT KeepAlive Settings")
+            .inner_size(560.0, 760.0)
+            .min_inner_size(480.0, 600.0)
+            .decorations(true)
+            .resizable(true)
+            .visible(false)
+            .build()
+    else {
+        return;
+    };
     dock_to_right_edge(&window, anchor);
-    let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
 }
@@ -198,11 +223,10 @@ fn dock_to_right_edge(window: &tauri::WebviewWindow<Wry>, anchor: Option<Physica
 }
 
 /// Tooltip text: what is playing, where, at what level.
-fn tooltip_text(state: &Arc<AppState>) -> String {
-    let snap = state.snapshot();
+fn tooltip_text(snap: &UiState) -> String {
     let label = if snap.playing { "Playing" } else { "Paused" };
     let what = format!("{} {}%", snap.preset, trim_percent(snap.volume));
-    match snap.device_name {
+    match snap.device_name.as_deref() {
         Some(d) => format!("BT KeepAlive: {label} {what} on {d}"),
         None => format!("BT KeepAlive: {label} {what}"),
     }

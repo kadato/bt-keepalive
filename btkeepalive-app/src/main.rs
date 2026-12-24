@@ -159,14 +159,13 @@ fn run_windows(cli: Cli) {
             move |name, error| state.set_device(name, error)
         });
     let audio = Arc::new(std::sync::Mutex::new(Some(manager)));
-    // Config save sweeper.
+    // Config save sweeper: sleeps until a setting changes, then saves once.
     {
         let state = Arc::clone(&state);
         std::thread::Builder::new()
             .name("config-sweeper".to_string())
             .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                state.sweep_save();
+                state.wait_and_sweep_save();
             })
             .expect("sweeper thread spawns");
     }
@@ -283,14 +282,6 @@ fn run_tauri(
                 Ok(())
             }
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
-        })
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::set_preset,
@@ -312,8 +303,13 @@ fn run_tauri(
         .build(tauri::generate_context!())
         .expect("tauri app builds")
         .run(move |_handle, event| {
-            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-                state_for_exit.flush_save();
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // Closing the lazy settings window must leave the tray alive.
+                if code.is_none() {
+                    api.prevent_exit();
+                } else {
+                    state_for_exit.flush_save();
+                }
             }
         });
 }
