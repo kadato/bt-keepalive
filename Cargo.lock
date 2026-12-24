@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "btkeepalive-app"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "btkeepalive-audio",
  "btkeepalive-core",

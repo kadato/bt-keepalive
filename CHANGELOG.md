@@ -2,6 +2,23 @@
 
 <!-- version list -->
 
+## v2.2.2 (2026-12-24)
+
+### Performance
+
+- Create the Settings WebView2 window lazily on open and destroy it on
+  close instead of keeping Chromium resident while hidden in the tray.
+- Skip precomputing audio tables in Pulse mode and shorten Continuous
+  tables from 10 s to 2 s (80% less table RAM).
+- Replace 250 ms polling loops in `config-sweeper` and `audio-manager`
+  with event-driven waits, and drop the 5 s pulse sleep cap.
+- Skip regenerating audio tables when only play state or volume changes,
+  and drop old tables outside the audio mutex.
+- Fuse gain and clamp into the table copy loops and remove per-frame
+  modulo in the binaural loop.
+- Cache rendered tray icons and avoid double state snapshots on refresh.
+- Enable thin LTO, single codegen unit, and stripping in release builds.
+
 ## v2.2.1 (2026-09-27)
 
 ### Bug Fixes
