@@ -273,8 +273,8 @@ impl AppState {
         }
     }
 
-    /// Persist when the debounce window has passed. Called by the
-    /// sweeper thread and at shutdown.
+    /// Persist when the debounce window has passed. Retained for unit tests.
+    #[cfg(test)]
     pub fn sweep_save(&self) {
         let now = Instant::now();
         let should = {
